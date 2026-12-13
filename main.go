@@ -13,14 +13,20 @@ type sensorState struct {
 	presence bool
 }
 
-// enter Bridge IP and API password here
-var bridge = huego.New("192.168.1.7", os.Getenv("HUE_API_KEY"))
+// bridge is the Hue bridge client; the API key is read from HUE_API_KEY in main
+var bridge *huego.Bridge
 
 // savedState contains in-memory state of all sensors
 var savedState = make(map[int]sensorState)
 
 func main() {
 	logrus.SetLevel(logrus.DebugLevel)
+
+	apiKey := os.Getenv("HUE_API_KEY")
+	if apiKey == "" {
+		logrus.Fatal("HUE_API_KEY environment variable is not set")
+	}
+	bridge = huego.New("192.168.1.7", apiKey)
 
 	if err := showLights(); err != nil {
 		logrus.Error(err)
@@ -29,10 +35,10 @@ func main() {
 	for {
 		sensors, err := bridge.GetSensors()
 		if err != nil {
-			logrus.Errorf("bridge: %q", err)
+			logrus.Errorf("bridge: %v", err)
+		} else {
+			checkChanges(savedState, sensors)
 		}
-
-		checkChanges(savedState, sensors)
 		time.Sleep(1 * time.Second)
 	}
 
@@ -43,16 +49,18 @@ func alertLight(sensor huego.Sensor) {
 	if sensor.ID == 12 {
 		light, err := bridge.GetLight(3)
 		if err != nil {
-			logrus.Error(err)
+			logrus.Errorf("get light 3: %v", err)
+			return
+		}
+		if light.State == nil {
+			logrus.Error("get light 3: bridge returned no state")
+			return
 		}
 
-		lightState := huego.State{Alert: "select"}
-		if light.IsOn() {
-			lightState.On = true
-		} else {
-			lightState.On = false
+		lightState := huego.State{Alert: "select", On: light.IsOn()}
+		if _, err := bridge.SetLightState(3, lightState); err != nil {
+			logrus.Errorf("set light 3 state: %v", err)
 		}
-		bridge.SetLightState(3, lightState)
 	}
 
 }
@@ -60,22 +68,30 @@ func alertLight(sensor huego.Sensor) {
 func checkChanges(savedState map[int]sensorState, sensors []huego.Sensor) {
 
 	for _, sensor := range sensors {
-		if sensor.Type == "ZLLPresence" {
-
-			if _, exists := savedState[sensor.ID]; !exists {
-				logrus.Infof("found sensor %q, saving as ID %d", sensor.Name, sensor.ID)
-				savedState[sensor.ID] = sensorState{ID: sensor.ID, presence: sensor.State["presence"].(bool)}
-			} else {
-
-				if savedState[sensor.ID].presence != sensor.State["presence"].(bool) {
-					logrus.Debugf("change detected for sensor %q --> %v", sensor.Name, sensor.State["presence"].(bool))
-					alertLight(sensor)
-					savedState[sensor.ID] = sensorState{ID: sensor.ID, presence: sensor.State["presence"].(bool)}
-				}
-			}
-
+		if sensor.Type != "ZLLPresence" {
+			continue
 		}
 
+		presence, ok := sensor.State["presence"].(bool)
+		if !ok {
+			logrus.Debugf("sensor %q (ID %d) has no presence value, skipping", sensor.Name, sensor.ID)
+			continue
+		}
+
+		previous, exists := savedState[sensor.ID]
+		if !exists {
+			logrus.Infof("found sensor %q, saving as ID %d", sensor.Name, sensor.ID)
+			savedState[sensor.ID] = sensorState{ID: sensor.ID, presence: presence}
+			continue
+		}
+
+		if previous.presence != presence {
+			logrus.Debugf("change detected for sensor %q --> %v", sensor.Name, presence)
+			if presence {
+				alertLight(sensor)
+			}
+			savedState[sensor.ID] = sensorState{ID: sensor.ID, presence: presence}
+		}
 	}
 }
 
